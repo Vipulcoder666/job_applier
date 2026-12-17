@@ -7,6 +7,7 @@ Run: job-applier [--profile NAME] [--scrape-only | --email-only] [--dry-run] [--
 """
 
 import argparse
+import re
 import sys
 import time
 from datetime import datetime
@@ -24,6 +25,47 @@ from personal.linkedin.scraper.linkedin_scraper import BrowserClosedError, run_s
 from personal.linkedin.scraper.session_manager import get_authenticated_browser
 
 log = get_logger(__name__)
+
+_INDIA_RE = re.compile(
+    r"\b(india|indian|delhi|ncr|noida|gurugram|gurgaon|bengaluru|bangalore|hyderabad|pune|mumbai|"
+    r"chennai|kolkata|ahmedabad|jaipur|chandigarh|kochi|indore|lucknow|kanpur|haryana|karnataka|"
+    r"maharashtra|telangana|tamil nadu|inr|lpa|lakhs)\b",
+    re.I,
+)
+_US_VISA_BLOCK_RE = re.compile(
+    r"\b(w2|c2c|corp[\s-]+to[\s-]+corp|opt|cpt|h1b|h-1b|green card|us citizen|u\.s\. citizen|usc|ead|"
+    r"no sponsorship|without sponsorship|authorized to work in the u\.?s\.?)\b",
+    re.I,
+)
+_OUTSIDE_INDIA_RE = re.compile(
+    r"\b(united states|u\.s\.a?\.?|usa|new york|nyc|san francisco|california|texas|austin|dallas|"
+    r"houston|chicago|seattle|boston|atlanta|miami|florida|virginia|new jersey|maryland|illinois|"
+    r"north carolina|georgia|washington dc|arizona|colorado|denver|michigan|ohio|pennsylvania|"
+    r"united kingdom|uk|london|manchester|germany|berlin|munich|france|paris|netherlands|"
+    r"amsterdam|ireland|dublin|spain|poland|europe|emea|canada|toronto|vancouver|montreal|"
+    r"ontario|calgary|ottawa|uae|dubai|abu dhabi|saudi|riyadh|qatar|doha|singapore|australia|"
+    r"sydney|melbourne|indonesia|jakarta|malaysia|philippines|japan|tokyo)\b",
+    re.I,
+)
+_REMOTE_RE = re.compile(r"\b(remote|work from anywhere|worldwide|fully distributed|global remote)\b", re.I)
+_COUNTRY_LOCKED_REMOTE_RE = re.compile(
+    r"\b(us[\s-]+remote|remote[\s-]+(in|within|only)?[\s-]*(us|usa|u\.s\.|uk|canada|eu|europe))\b",
+    re.I,
+)
+
+
+def _skip_outside_india_non_remote(post_text: str) -> tuple[bool, str]:
+    """Skip outside-India posts unless genuinely remote without US/local work-auth restrictions."""
+    text = post_text or ""
+    if _INDIA_RE.search(text):
+        return False, ""
+    if m := _US_VISA_BLOCK_RE.search(text):
+        return True, f"visa/work-auth restriction ({m.group(0)})"
+    if m := _OUTSIDE_INDIA_RE.search(text):
+        if _REMOTE_RE.search(text) and not _COUNTRY_LOCKED_REMOTE_RE.search(text):
+            return False, ""
+        return True, f"outside India & not global remote ({m.group(0)})"
+    return False, ""
 
 
 def incremental_options(db) -> dict:
@@ -169,7 +211,9 @@ def run_pipeline(scrape_only: bool = False):
                 if db.save_post(post):
                     scrape_stats["new_posts"] += 1
                 if is_job_relevant(post.get("post_text", ""))[0]:
-                    relevant.append(post)
+                    skip_ext, _ = _skip_outside_india_non_remote(post.get("post_text", ""))
+                    if not skip_ext:
+                        relevant.append(post)
             scrape_stats["relevant"] += len(relevant)
             scrape_stats["skipped"] += len(posts) - len(relevant)
             found = extract_emails_from_posts(relevant) if relevant else []
@@ -310,6 +354,11 @@ def run_pipeline(scrape_only: bool = False):
 
         if Config.SKIP_PERSONAL_EMAILS and is_personal_email(target_email):
             log.info(f"[Verifier] ⏭️  Skipping personal email (SKIP_PERSONAL_EMAILS=true): {target_email}")
+            continue
+
+        skip_ext, ext_reason = _skip_outside_india_non_remote(record.get("post_text", ""))
+        if skip_ext:
+            log.info(f"[Verifier] ⏭️  Skipping {target_email}: {ext_reason}")
             continue
 
         is_valid, reason = verify_email(target_email)
